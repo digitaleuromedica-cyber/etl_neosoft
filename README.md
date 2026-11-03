@@ -9,8 +9,6 @@ Dokumentasi pipeline ETL Neosoft dari MariaDB ke BigQuery.
 - Jumlah tabel target: **29**
 - Metode load: **full refresh harian** per tabel
 - Sumber: MariaDB Neosoft via koneksi langsung
-- Tidak memakai Tailscale
-- `neosoft_skin_plus` **tidak dipakai** karena user `euro` tidak memiliki akses SELECT
 
 ## Sumber Database
 
