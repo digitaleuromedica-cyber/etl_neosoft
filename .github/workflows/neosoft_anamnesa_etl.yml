@@ -1,0 +1,50 @@
+name: Neosoft Anamnesa ETL
+
+on:
+  schedule:
+    # 01:30 WIB = 18:30 UTC
+    - cron: '30 18 * * *'
+
+  workflow_dispatch:
+
+concurrency:
+  group: neosoft-anamnesa-etl
+  cancel-in-progress: false
+
+env:
+  NEOSOFT_MYSQL_HOST: ${{ secrets.NEOSOFT_MYSQL_HOST }}
+  NEOSOFT_MYSQL_PORT: ${{ secrets.NEOSOFT_MYSQL_PORT }}
+  NEOSOFT_MYSQL_USER: ${{ secrets.NEOSOFT_MYSQL_USER }}
+  NEOSOFT_MYSQL_PASSWORD: ${{ secrets.NEOSOFT_MYSQL_PASSWORD }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  run-neosoft-anamnesa:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas numpy pyarrow PyMySQL SQLAlchemy google-cloud-bigquery db-dtypes
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Verify Neosoft MySQL Connectivity
+        run: |
+          python -c "import os, pymysql; c = pymysql.connect(host=os.environ['NEOSOFT_MYSQL_HOST'], port=int(os.environ['NEOSOFT_MYSQL_PORT']), user=os.environ['NEOSOFT_MYSQL_USER'], password=os.environ['NEOSOFT_MYSQL_PASSWORD'], connect_timeout=15); c.close(); print('Neosoft MySQL connection OK')"
+
+      - name: Run Neosoft Anamnesa ETL
+        run: python etl_neosoft.py --group anamnesa
