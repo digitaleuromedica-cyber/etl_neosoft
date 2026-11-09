@@ -101,17 +101,6 @@ DATE_TYPES = {"date"}
 DATETIME_TYPES = {"datetime", "timestamp"}
 TIME_TYPES = {"time"}
 
-BQ_TYPE_ALIASES = {
-    "INT64": "INTEGER",
-    "FLOAT64": "FLOAT",
-    "BOOL": "BOOLEAN",
-}
-
-
-def normalize_bq_type(field_type):
-    field_type = field_type.upper()
-    return BQ_TYPE_ALIASES.get(field_type, field_type)
-
 
 def log(message):
     print(message, flush=True)
@@ -368,14 +357,8 @@ def load_table(engines, table, pk, client, no_load=False):
         return total_source
 
     target_id = f"{DATASET_ID}.{table}"
-    expected_schema = [
-        (f.name, normalize_bq_type(f.field_type))
-        for f in build_bq_schema(columns)
-    ]
-    actual_schema = [
-        (name, normalize_bq_type(field_type))
-        for name, field_type in get_target_schema(client, target_id)
-    ]
+    expected_schema = [(f.name, f.field_type) for f in build_bq_schema(columns)]
+    actual_schema = get_target_schema(client, target_id)
     if actual_schema != expected_schema:
         raise RuntimeError(
             f"Schema target {target_id} berbeda dengan schema ETL. "
