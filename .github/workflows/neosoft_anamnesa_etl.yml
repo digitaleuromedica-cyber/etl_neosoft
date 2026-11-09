@@ -21,7 +21,7 @@ env:
 jobs:
   run-neosoft-anamnesa:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 180
 
     steps:
       - name: Checkout Repository
@@ -35,7 +35,7 @@ jobs:
       - name: Install Dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas numpy pyarrow PyMySQL SQLAlchemy google-cloud-bigquery db-dtypes pandas-gbq
+          pip install pandas numpy pyarrow PyMySQL SQLAlchemy google-cloud-bigquery db-dtypes
 
       - name: Authenticate to Google Cloud
         uses: google-github-actions/auth@v3
