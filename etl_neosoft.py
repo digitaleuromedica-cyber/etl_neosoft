@@ -30,7 +30,20 @@ SOURCE_DATABASES = [
     {"database": "neosoft_esc", "brand": "ESC"},
     {"database": "neosoft_eurohairlab", "brand": "EHL"},
     {"database": "neosoft_euroskinlab", "brand": "ESL"},
+    {"database": "neosoft_skin_plus", "brand": "SKIN+"},
 ]
+
+SKIN_PLUS_DB = "neosoft_skin_plus"
+SKIN_PLUS_DEFAULT_BRAND = "SKIN+"
+SKIN_PLUS_SLIM_ONLY_BRAND = "SKIN+ SLIM+"
+OUTLET_COLUMN_BY_TABLE = {
+    "outlets": "id_outlet",
+    "customer_outlets": "outlet_id",
+    "customers": "origin_outlet_id",
+    "appointments": "outlet_id",
+    "anamnesas": "outlet_id",
+}
+_outlet_brand_cache = None
 
 GROUPS = {
     "anamnesa": [
@@ -88,17 +101,6 @@ DATE_TYPES = {"date"}
 DATETIME_TYPES = {"datetime", "timestamp"}
 TIME_TYPES = {"time"}
 
-BQ_TYPE_ALIASES = {
-    "INT64": "INTEGER",
-    "FLOAT64": "FLOAT",
-    "BOOL": "BOOLEAN",
-}
-
-
-def normalize_bq_type(field_type):
-    field_type = field_type.upper()
-    return BQ_TYPE_ALIASES.get(field_type, field_type)
-
 
 def log(message):
     print(message, flush=True)
@@ -114,6 +116,37 @@ def build_engine(database):
         database=database,
     )
     return create_engine(url, pool_pre_ping=True, pool_recycle=1800)
+
+
+def get_skin_plus_outlet_brand_map(engines):
+    global _outlet_brand_cache
+    if _outlet_brand_cache is not None:
+        return _outlet_brand_cache
+
+    engine = engines[SKIN_PLUS_DB]
+    df = pd.read_sql_query(
+        "SELECT id_outlet, outlet_name FROM outlets", engine
+    )
+    mapping = {}
+    for row in df.itertuples(index=False):
+        outlet_name = str(row.outlet_name).lower()
+        is_slim_only = "slim+" in outlet_name and "skin+" not in outlet_name
+        mapping[row.id_outlet] = (
+            SKIN_PLUS_SLIM_ONLY_BRAND
+            if is_slim_only
+            else SKIN_PLUS_DEFAULT_BRAND
+        )
+    _outlet_brand_cache = mapping
+    return mapping
+
+
+def resolve_skin_plus_brand(df, table, outlet_brand_map):
+    outlet_column = OUTLET_COLUMN_BY_TABLE.get(table)
+    if not outlet_column or outlet_column not in df.columns:
+        return pd.Series(SKIN_PLUS_DEFAULT_BRAND, index=df.index)
+
+    brands = df[outlet_column].map(outlet_brand_map)
+    return brands.fillna(SKIN_PLUS_DEFAULT_BRAND)
 
 
 def map_type(data_type):
@@ -287,7 +320,15 @@ def load_table(engines, table, pk, client, no_load=False):
         )
         source_counts[database] = len(df_source)
         df_source["source_database"] = database
-        df_source["source_brand"] = source["brand"]
+
+        if database == SKIN_PLUS_DB:
+            outlet_brand_map = get_skin_plus_outlet_brand_map(engines)
+            df_source["source_brand"] = resolve_skin_plus_brand(
+                df_source, table, outlet_brand_map
+            )
+        else:
+            df_source["source_brand"] = source["brand"]
+
         frames.append(df_source)
 
     df = pd.concat(frames, ignore_index=True, sort=False)
@@ -316,14 +357,8 @@ def load_table(engines, table, pk, client, no_load=False):
         return total_source
 
     target_id = f"{DATASET_ID}.{table}"
-    expected_schema = [
-        (f.name, normalize_bq_type(f.field_type))
-        for f in build_bq_schema(columns)
-    ]
-    actual_schema = [
-        (name, normalize_bq_type(field_type))
-        for name, field_type in get_target_schema(client, target_id)
-    ]
+    expected_schema = [(f.name, f.field_type) for f in build_bq_schema(columns)]
+    actual_schema = get_target_schema(client, target_id)
     if actual_schema != expected_schema:
         raise RuntimeError(
             f"Schema target {target_id} berbeda dengan schema ETL. "
