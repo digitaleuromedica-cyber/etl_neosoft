@@ -1,4 +1,4 @@
-name: Neosoft Rooms ETL
+name: Neosoft ETL
 
 on:
   schedule:
