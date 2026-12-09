@@ -1,0 +1,100 @@
+name: Neosoft Rooms to BigQuery ETL
+
+on:
+  schedule:
+    # Every day at 20:00 UTC = 03:00 WIB (Jakarta)
+    - cron: '0 20 * * *'
+
+  # Run manually from the GitHub Actions tab
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (extract and check only, no load)'
+        type: boolean
+        default: false
+
+concurrency:
+  group: neosoft-rooms-etl
+  cancel-in-progress: false
+
+env:
+  # Uses NEOSOFT_MYSQL_* secrets if they exist, otherwise the
+  # existing MYSQL_* secrets (same server as the other MySQL ETLs).
+  NEOSOFT_MYSQL_HOST: ${{ secrets.NEOSOFT_MYSQL_HOST || secrets.MYSQL_HOST }}
+  NEOSOFT_MYSQL_PORT: ${{ secrets.NEOSOFT_MYSQL_PORT || secrets.MYSQL_PORT || '3306' }}
+  NEOSOFT_MYSQL_USER: ${{ secrets.NEOSOFT_MYSQL_USER || secrets.MYSQL_USER }}
+  NEOSOFT_MYSQL_PASSWORD: ${{ secrets.NEOSOFT_MYSQL_PASSWORD || secrets.MYSQL_PASSWORD }}
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  run-neosoft-rooms-pipeline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout Repository Kode
+        uses: actions/checkout@v7
+
+      - name: Validate Tailscale Secret Format
+        env:
+          TS_OAUTH_SECRET: ${{ secrets.TS_OAUTH_SECRET }}
+        run: |
+          if [[ "$TS_OAUTH_SECRET" == *"?"* ]]; then
+            echo "ERROR: TS_OAUTH_SECRET masih mengandung karakter '?'."
+            echo "Simpan hanya bagian tskey-client-... tanpa query string."
+            exit 1
+          fi
+          case "$TS_OAUTH_SECRET" in
+            tskey-client-*) echo "Format TS_OAUTH_SECRET OK" ;;
+            *) echo "ERROR: TS_OAUTH_SECRET harus diawali tskey-client-"; exit 1 ;;
+          esac
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v4
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:euromedica-staff
+          ping: 100.87.194.79
+
+      - name: Setup Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.13'
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install pandas pyarrow PyMySQL SQLAlchemy google-cloud-bigquery db-dtypes
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Verify Neosoft MySQL Connectivity
+        run: |
+          python -c "
+          import os, pymysql
+          c = pymysql.connect(
+              host=os.environ['NEOSOFT_MYSQL_HOST'],
+              port=int(os.environ['NEOSOFT_MYSQL_PORT']),
+              user=os.environ['NEOSOFT_MYSQL_USER'],
+              password=os.environ['NEOSOFT_MYSQL_PASSWORD'],
+              connect_timeout=15,
+          )
+          cur = c.cursor()
+          for db in ['neosoft_esc', 'neosoft_eurohairlab', 'neosoft_euroskinlab', 'neosoft_skin_plus']:
+              cur.execute(f'SELECT COUNT(*) FROM \`{db}\`.rooms')
+              print(db, 'rooms =', cur.fetchone()[0])
+          c.close()
+          print('MySQL connection OK')
+          "
+
+      - name: Run Neosoft Rooms ETL
+        run: |
+          if [[ "${{ github.event.inputs.dry_run }}" == "true" ]]; then
+            python neosoft_rooms_etl.py --dry-run
+          else
+            python neosoft_rooms_etl.py
+          fi
