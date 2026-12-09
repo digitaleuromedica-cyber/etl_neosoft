@@ -14,7 +14,10 @@ Two modes:
   deleted in Neosoft, which incremental runs cannot see.
   The first run is always a full refresh (no table yet).
 
-- Columns added: brand, source_database, etl_loaded_at.
+- Matches the existing neosoft.appointments table (same schema as the
+  etl_neosoft.py loader): source_database, source_brand, <Neosoft
+  columns>, _extracted_at. Column types are taken from the existing
+  table, so IDs stay INTEGER and start_time/end_time stay STRING.
 - Key column: the first of KEY_CANDIDATES found (id_appointments,
   id_appointment, appointment_id, id). Appointment IDs repeat across brands.
 - Change tracking uses updated_at / created_at, whichever exist. A brand
@@ -313,9 +316,9 @@ def extract_all(sources, run_ts, watermarks, full, lookback_days):
             df = read_appointments(engine, database, columns, since)
             df.columns = [bq_column_name(c) for c in df.columns]
 
+            df.insert(0, "source_brand", brand)
             df.insert(0, "source_database", database)
-            df.insert(0, "brand", brand)
-            df["etl_loaded_at"] = run_ts
+            df["_extracted_at"] = run_ts
 
             log(f"  {brand}: {len(df):,} rows, {len(df.columns)} columns")
 
@@ -439,7 +442,7 @@ def whole_numbers_as_int(series):
 
 def transform(df, key):
 
-    protected = {"brand", "source_database", "etl_loaded_at"}
+    protected = {"source_brand", "source_database", "_extracted_at"}
 
     for col in df.columns:
 
@@ -482,13 +485,7 @@ def transform(df, key):
         else:
             df[col] = series.map(to_text).astype("string")
 
-    # IDs as strings so the key is consistent across brands
-    df[key] = df[key].map(
-        lambda v: None if pd.isna(v) else str(int(v))
-        if isinstance(v, float) and float(v).is_integer() else str(v)
-    ).astype("string")
-
-    df["etl_loaded_at"] = pd.to_datetime(df["etl_loaded_at"], utc=True)
+    df["_extracted_at"] = pd.to_datetime(df["_extracted_at"], utc=True)
 
     return df
 
@@ -574,18 +571,35 @@ def ensure_dataset(client):
         client.create_dataset(dataset, exists_ok=True)
 
 
-def set_table_info(client, table_id, description):
+def keep_table_alive(client, table_id):
+    """Override any default table expiration set on the dataset."""
 
     table = client.get_table(table_id)
     table.expires = pd.Timestamp(TABLE_EXPIRATION).to_pydatetime()
-    table.description = description
-    client.update_table(table, ["expires", "description"])
+    client.update_table(table, ["expires"])
 
-    return table
+    return client.get_table(table_id)
 
 
-def load_full(client, df, key):
-    """Replace the whole table in one atomic load job."""
+def load_full(client, df, key, target):
+    """
+    Replace the whole table in one atomic load job. When the table
+    already exists, its schema (types and REQUIRED modes) is kept.
+    """
+
+    schema = None
+
+    if target is not None:
+        df = coerce_to_schema(df, target.schema)
+
+        # Columns the table has but this extract doesn't: keep, as NULL
+        for field in target.schema:
+            if field.name not in df.columns:
+                df[field.name] = None
+
+        schema = [f for f in target.schema if f.name in df.columns]
+        order = [f.name for f in target.schema]
+        df = df[order + [c for c in df.columns if c not in order]]
 
     log(f"FULL REFRESH | loading {len(df):,} rows into {TARGET_TABLE}")
 
@@ -593,16 +607,12 @@ def load_full(client, df, key):
         df,
         TARGET_TABLE,
         job_config=bigquery.LoadJobConfig(
+            schema=schema,  # None on the very first load: detected
             write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
         ),
     ).result()
 
-    table = set_table_info(
-        client, TARGET_TABLE,
-        "Neosoft appointments from all brand databases "
-        f"(ESC, EHL, ESL, SKIN+). Key: (source_database, {key}). "
-        "Daily incremental MERGE, weekly full refresh.",
-    )
+    table = keep_table_alive(client, TARGET_TABLE)
 
     if table.num_rows != len(df):
         raise RuntimeError(
@@ -620,6 +630,8 @@ def load_incremental(client, df, key, target):
 
     existing = {f.name for f in target.schema}
     known_schema = [f for f in target.schema if f.name in df.columns]
+    order = [f.name for f in known_schema]
+    df = df[order + [c for c in df.columns if c not in existing]]
 
     log(f"INCREMENTAL | loading {len(df):,} rows into {STAGING_TABLE}")
 
@@ -632,9 +644,7 @@ def load_incremental(client, df, key, target):
         ),
     ).result()
 
-    staging = set_table_info(
-        client, STAGING_TABLE, "Staging for neosoft.appointments ETL"
-    )
+    staging = keep_table_alive(client, STAGING_TABLE)
 
     if staging.num_rows != len(df):
         raise RuntimeError(
@@ -752,10 +762,12 @@ def main():
     validate(df, key)
 
     log("Rows per brand: " + json.dumps(
-        df["brand"].value_counts().to_dict()
+        df["source_brand"].value_counts().to_dict()
     ))
 
     if args.dry_run:
+        if target is not None:
+            df = coerce_to_schema(df, target.schema)
         print(df.dtypes.to_string())
         print(df.head(10).to_string())
         log("DRY RUN: nothing loaded")
@@ -764,7 +776,7 @@ def main():
     ensure_dataset(client)
 
     if full:
-        load_full(client, df, key)
+        load_full(client, df, key, target)
     else:
         load_incremental(client, df, key, target)
 
