@@ -2,8 +2,8 @@ name: Neosoft Rooms ETL
 
 on:
   schedule:
-    # 03:00 WIB = 20:00 UTC
-    - cron: '0 20 * * *'
+    # 03:25 WIB = 20:25 UTC
+    - cron: '25 20 * * *'
 
   workflow_dispatch:
 
@@ -48,3 +48,6 @@ jobs:
 
       - name: Run Neosoft Rooms ETL
         run: python neosoft_rooms.py
+
+      - name: Run Neosoft Appointments ETL
+        run: python neosoft_appointments.py
