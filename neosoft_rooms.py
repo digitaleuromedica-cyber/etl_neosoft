@@ -8,7 +8,7 @@ into one table: euromedica-495509.neosoft.rooms
   of it. The load is one WRITE_TRUNCATE job, which is atomic: if it fails
   the previous table stays as it was.
 - Columns added: brand, source_database, etl_loaded_at.
-- Unique key: (source_database, id). Room IDs repeat across brands.
+- Unique key: (source_database, id_room). Room IDs repeat across brands.
 - Neosoft DATETIME values have no time zone. They are read as Jakarta
   time and stored as UTC TIMESTAMP (BigQuery shows them in UTC; use
   DATETIME(col, 'Asia/Jakarta') to see local time).
@@ -61,7 +61,8 @@ SOURCE_DATABASES = [
 
 SOURCE_TABLE = "rooms"
 TARGET_TABLE = f"{DATASET_ID}.rooms"
-KEY_COLUMNS = ["source_database", "id"]
+SOURCE_KEY = "id_room"
+KEY_COLUMNS = ["source_database", SOURCE_KEY]
 
 MYSQL_MAX_RETRIES = 3
 
@@ -160,9 +161,9 @@ def extract_all(sources, run_ts):
             df = read_rooms(engine, database)
             df.columns = [bq_column_name(c) for c in df.columns]
 
-            if "id" not in df.columns:
+            if SOURCE_KEY not in df.columns:
                 raise RuntimeError(
-                    f"{database}.{SOURCE_TABLE} has no `id` column. "
+                    f"{database}.{SOURCE_TABLE} has no `{SOURCE_KEY}` column. "
                     f"Columns: {list(df.columns)}"
                 )
 
@@ -331,7 +332,7 @@ def transform(df):
             df[col] = series.map(to_text).astype("string")
 
     # IDs as strings so the key is consistent across brands
-    df["id"] = df["id"].map(
+    df[SOURCE_KEY] = df[SOURCE_KEY].map(
         lambda v: None if pd.isna(v) else str(int(v))
         if isinstance(v, float) and float(v).is_integer() else str(v)
     ).astype("string")
@@ -353,7 +354,7 @@ def validate(df, sources):
         f"duplicate_keys={dupes}")
 
     if null_keys or dupes:
-        raise RuntimeError("rooms: null or duplicate (source_database, id)")
+        raise RuntimeError(f"rooms: null or duplicate {tuple(KEY_COLUMNS)}")
 
     for source in sources:
         if not (df["source_database"] == source["database"]).any():
@@ -400,7 +401,7 @@ def load(client, df):
     table.expires = pd.Timestamp(TABLE_EXPIRATION).to_pydatetime()
     table.description = (
         "Neosoft rooms from all brand databases "
-        "(ESC, EHL, ESL, SKIN+). Key: (source_database, id). "
+        "(ESC, EHL, ESL, SKIN+). Key: (source_database, id_room). "
         "Full refresh each run."
     )
     client.update_table(table, ["expires", "description"])
