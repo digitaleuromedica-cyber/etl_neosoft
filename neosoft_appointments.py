@@ -9,14 +9,14 @@ Two modes:
   updated since the last load (minus a safety lookback, default 3 days)
   are read, then MERGEd into the table on (source_database, <key>).
   New appointments are added, changed ones are updated.
-- Full refresh (--full, weekly): every row is reloaded and the table is
+- Full refresh (--full, or automatically every Sunday WIB): every row is reloaded and the table is
   replaced in one atomic load. This also removes appointments that were
   deleted in Neosoft, which incremental runs cannot see.
   The first run is always a full refresh (no table yet).
 
 - Columns added: brand, source_database, etl_loaded_at.
-- Key column: the first of KEY_CANDIDATES found (id_appointment,
-  appointment_id, id). Appointment IDs repeat across brands.
+- Key column: the first of KEY_CANDIDATES found (id_appointments,
+  id_appointment, appointment_id, id). Appointment IDs repeat across brands.
 - Change tracking uses updated_at / created_at, whichever exist. A brand
   with neither is fully re-read on every run.
 - Neosoft DATETIME values have no time zone. They are read as Jakarta
@@ -27,7 +27,7 @@ Two modes:
   are added to the table automatically.
 
 Usage:
-    python neosoft_appointments_etl.py               # incremental
+    python neosoft_appointments_etl.py               # incremental (full on Sunday)
     python neosoft_appointments_etl.py --full        # full refresh
     python neosoft_appointments_etl.py --dry-run     # extract + check only
     python neosoft_appointments_etl.py --lookback-days 7
@@ -75,10 +75,14 @@ SOURCE_TABLE = "appointments"
 TARGET_TABLE = f"{DATASET_ID}.appointments"
 STAGING_TABLE = f"{DATASET_ID}._staging_appointments"
 
-KEY_CANDIDATES = ["id_appointment", "appointment_id", "id"]
+KEY_CANDIDATES = ["id_appointments", "id_appointment", "appointment_id", "id"]
 WATERMARK_CANDIDATES = ["updated_at", "created_at"]
 
 DEFAULT_LOOKBACK_DAYS = int(os.getenv("NEOSOFT_LOOKBACK_DAYS", "3"))
+
+# Weekly full refresh on this Jakarta weekday (Monday=0 ... Sunday=6).
+# Set NEOSOFT_FULL_REFRESH_WEEKDAY=-1 to turn it off.
+FULL_REFRESH_WEEKDAY = int(os.getenv("NEOSOFT_FULL_REFRESH_WEEKDAY", "6"))
 READ_CHUNK_SIZE = 50_000
 MYSQL_MAX_RETRIES = 3
 
@@ -688,6 +692,10 @@ def parse_args():
              "deleted in Neosoft).",
     )
     parser.add_argument(
+        "--incremental", action="store_true",
+        help="Skip the weekly full refresh, even on Sunday.",
+    )
+    parser.add_argument(
         "--lookback-days", type=int, default=DEFAULT_LOOKBACK_DAYS,
         help="Incremental safety window before the last loaded change "
              f"(default {DEFAULT_LOOKBACK_DAYS}).",
@@ -709,10 +717,17 @@ def main():
     client = bigquery.Client(project=PROJECT)
     target = get_target_table(client)
 
-    full = args.full or target is None
+    weekly = (
+        datetime.now(JAKARTA_TZ).weekday() == FULL_REFRESH_WEEKDAY
+        and not args.incremental
+    )
+
+    full = args.full or target is None or weekly
 
     if target is None:
         log(f"{TARGET_TABLE} does not exist yet: running a full load")
+    elif weekly and not args.full:
+        log("Weekly full refresh day: running a full load")
 
     watermarks = {} if full else get_watermarks(client, target)
 
