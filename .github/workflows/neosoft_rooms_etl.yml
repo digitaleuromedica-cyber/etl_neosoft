@@ -47,4 +47,4 @@ jobs:
           python -c "import os, pymysql; c = pymysql.connect(host=os.environ['NEOSOFT_MYSQL_HOST'], port=int(os.environ['NEOSOFT_MYSQL_PORT']), user=os.environ['NEOSOFT_MYSQL_USER'], password=os.environ['NEOSOFT_MYSQL_PASSWORD'], connect_timeout=15); c.close(); print('Neosoft MySQL connection OK')"
 
       - name: Run Neosoft Rooms ETL
-        run: python neosoft_rooms_etl.py
+        run: python neosoft_rooms.py
