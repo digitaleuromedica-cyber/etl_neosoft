@@ -2,8 +2,8 @@ name: Neosoft Rooms to BigQuery ETL
 
 on:
   schedule:
-    # Every day at 20:00 UTC = 03:00 WIB (Jakarta)
-    - cron: '0 20 * * *'
+    # Every day at 20:25 UTC = 03:00 WIB (Jakarta)
+    - cron: '25 20 * * *'
 
   # Run manually from the GitHub Actions tab
   workflow_dispatch:
