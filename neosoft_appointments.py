@@ -1,52 +1,38 @@
 """
-Neosoft MySQL -> BigQuery: appointments
+Neosoft MySQL -> BigQuery: appointments (by come_date range)
 
-Reads the `appointments` table from every Neosoft brand database and
-loads them into one table: euromedica-495509.neosoft.appointments
+Reads appointments from every Neosoft brand database, joined to their
+treatments, and reloads one come_date range in
+euromedica-495509.neosoft.appointments.
 
-Every brand's appointments are joined to their treatments
-(appointment_treatments -> product_treatments), so the table has one row
-per appointment treatment, with product_treatment_name (NULL when an
-appointment has no treatment).
+Each run:
+1. Reads, from every brand database, the appointments whose come_date is
+   between --start-date and --end-date (both included), one row per
+   appointment treatment, with product_treatment_name.
+2. In one transaction, deletes the BigQuery rows with come_date in that
+   range, plus any older rows of the same appointments (for example an
+   appointment moved into the range from another date), then inserts the
+   new rows.
+Rows outside the range are not touched. Default range: the last 3 days
+(today and the 2 days before it, Jakarta time).
 
-source_brand: ESC, ESL and EHL take it from their database.
-neosoft_skin_plus holds both SKIN+ and SLIM+ clinics, so its rows get
-SKIN+ or SLIM+ from SKIN_PLUS_TREATMENT_BRAND (SKIN+ when the treatment
-is missing or not in the mapping).
-
-Two modes:
-- Incremental (default, daily): for each brand, only rows created or
-  updated since the last load (minus a safety lookback, default 3 days)
-  are read. For every appointment in that batch, its rows in the table
-  are deleted and the new rows inserted, in one transaction. New
-  appointments are added, changed ones are replaced, and treatments
-  removed from an appointment disappear with it.
-- Full refresh (--full, or automatically every Sunday WIB): every row is reloaded and the table is
-  replaced in one atomic load. This also removes appointments that were
-  deleted in Neosoft, which incremental runs cannot see.
-  The first run is always a full refresh (no table yet).
-
-- Matches the existing neosoft.appointments table (same schema as the
-  etl_neosoft.py loader): source_database, source_brand, <Neosoft
-  columns>, _extracted_at. Column types are taken from the existing
-  table, so IDs stay INTEGER and start_time/end_time stay STRING.
-- Key column: the first of KEY_CANDIDATES found (id_appointments,
-  id_appointment, appointment_id, id). Appointment IDs repeat across brands,
-  and an appointment has one row per treatment.
-- Change tracking uses updated_at / created_at, whichever exist. A brand
-  with neither is fully re-read on every run.
+- source_brand: ESC, ESL and EHL take it from their database.
+  neosoft_skin_plus holds both SKIN+ and SLIM+ clinics, so its rows get
+  SKIN+ or SLIM+ from SKIN_PLUS_TREATMENT_BRAND (SKIN+ when the treatment
+  is missing or not in the mapping).
+- An appointment has one row per treatment (product_treatment_name is
+  NULL when it has none), so count appointments with
+  COUNT(DISTINCT id_appointments).
+- Column types are taken from the existing BigQuery table. New source
+  columns are added to the table automatically.
 - Neosoft DATETIME values have no time zone. They are read as Jakarta
   time and stored as UTC TIMESTAMP (use DATETIME(col, 'Asia/Jakarta')
-  to see local time).
-- Incremental rows are cast to the existing BigQuery column types, so a
-  small daily batch can't change the table schema. New source columns
-  are added to the table automatically.
+  to see local time). come_date is a DATE and is stored as is.
 
 Usage:
-    python neosoft_appointments_etl.py               # incremental (full on Sunday)
-    python neosoft_appointments_etl.py --full        # full refresh
-    python neosoft_appointments_etl.py --dry-run     # extract + check only
-    python neosoft_appointments_etl.py --lookback-days 7
+    python neosoft_appointments_etl.py                       # last 3 days
+    python neosoft_appointments_etl.py --start-date 2026-12-01 --end-date 2026-12-10
+    python neosoft_appointments_etl.py --start-date 2026-12-01 --end-date 2026-12-10 --dry-run
 """
 
 import argparse
@@ -91,11 +77,21 @@ SOURCE_TABLE = "appointments"
 TARGET_TABLE = f"{DATASET_ID}.appointments"
 STAGING_TABLE = f"{DATASET_ID}._staging_appointments"
 
+KEY = "id_appointments"
+DATE_COLUMN = "come_date"
+TREATMENT_COLUMN = "product_treatment_name"
+
+# Default range when no dates are given: today and the days before it,
+# DEFAULT_DAYS days in all (Jakarta time).
+DEFAULT_DAYS = 2000
+
 # Databases whose source_brand comes from the treatment (via
 # SKIN_PLUS_TREATMENT_BRAND) instead of from the database.
 BRAND_BY_TREATMENT_DATABASES = {"neosoft_skin_plus"}
-TREATMENT_COLUMN = "product_treatment_name"
 SKIN_PLUS_DEFAULT_BRAND = "SKIN+"
+
+READ_CHUNK_SIZE = 50_000
+MYSQL_MAX_RETRIES = 3
 
 # Treatment -> brand for neosoft_skin_plus, from item-wise sales (the brand
 # that sells each treatment most often, SKIN+/SLIM+ preferred over Premium).
@@ -276,16 +272,7 @@ SKIN_PLUS_TREATMENT_BRAND = {
     "Combo IPL Hair Removal - Feet + Toes": "SKIN+",
 }
 
-KEY_CANDIDATES = ["id_appointments", "id_appointment", "appointment_id", "id"]
-WATERMARK_CANDIDATES = ["updated_at", "created_at"]
 
-DEFAULT_LOOKBACK_DAYS = int(os.getenv("NEOSOFT_LOOKBACK_DAYS", "3"))
-
-# Weekly full refresh on this Jakarta weekday (Monday=0 ... Sunday=6).
-# Set NEOSOFT_FULL_REFRESH_WEEKDAY=-1 to turn it off.
-FULL_REFRESH_WEEKDAY = int(os.getenv("NEOSOFT_FULL_REFRESH_WEEKDAY", "6"))
-READ_CHUNK_SIZE = 50_000
-MYSQL_MAX_RETRIES = 3
 
 
 # ============================================================
@@ -358,56 +345,6 @@ def skin_plus_brands(treatments):
 
 
 # ============================================================
-# 2. BIGQUERY STATE (existing table, last loaded timestamps)
-# ============================================================
-
-def get_target_table(client):
-
-    try:
-        return client.get_table(TARGET_TABLE)
-    except NotFound:
-        return None
-
-
-def get_watermarks(client, target):
-    """
-    Latest change time already loaded, per source database, as a naive
-    Jakarta datetime (what Neosoft stores). Empty dict = nothing loaded.
-    """
-
-    if target is None:
-        return {}
-
-    columns = {f.name for f in target.schema}
-    marks = [c for c in WATERMARK_CANDIDATES if c in columns]
-
-    if not marks:
-        return {}
-
-    if len(marks) == 1:
-        expr = marks[0]
-    else:
-        parts = [f"IFNULL({c}, TIMESTAMP '1970-01-01')" for c in marks]
-        expr = f"GREATEST({', '.join(parts)})"
-
-    rows = client.query(f"""
-        SELECT source_database, MAX({expr}) AS last_change
-        FROM `{TARGET_TABLE}`
-        GROUP BY source_database
-    """).result()
-
-    output = {}
-
-    for row in rows:
-        if row["last_change"] is not None:
-            output[row["source_database"]] = (
-                row["last_change"].astimezone(JAKARTA_TZ).replace(tzinfo=None)
-            )
-
-    return output
-
-
-# ============================================================
 # 3. EXTRACT FROM MYSQL
 # ============================================================
 
@@ -446,39 +383,9 @@ def with_retries(label, func):
             time.sleep(wait)
 
 
-def source_columns(engine, database):
+def read_appointments(engine, database, start_date, end_date):
+    """One row per appointment treatment, come_date in [start, end]."""
 
-    sql = text("""
-        SELECT COLUMN_NAME
-        FROM information_schema.COLUMNS
-        WHERE TABLE_SCHEMA = :db AND TABLE_NAME = :tbl
-        ORDER BY ORDINAL_POSITION
-    """)
-
-    def run():
-        with engine.connect() as conn:
-            return [
-                r[0] for r in conn.execute(
-                    sql, {"db": database, "tbl": SOURCE_TABLE}
-                )
-            ]
-
-    columns = with_retries(f"reading columns of {database}", run)
-
-    if not columns:
-        raise RuntimeError(
-            f"{database}.{SOURCE_TABLE} not found or not readable"
-        )
-
-    return columns
-
-
-def read_appointments(engine, database, columns, since):
-
-    marks = [c for c in WATERMARK_CANDIDATES if c in columns]
-    params = {}
-
-    # One row per appointment treatment, for every brand
     sql = f"""
         SELECT a.*, c.`{TREATMENT_COLUMN}`
         FROM `{database}`.`{SOURCE_TABLE}` a
@@ -486,14 +393,13 @@ def read_appointments(engine, database, columns, since):
             ON a.`id_appointments` = b.`appointment_id`
         LEFT JOIN `{database}`.`product_treatments` c
             ON b.`treatment_id` = c.`id_product_treatment`
+        WHERE a.`{DATE_COLUMN}` >= :start_date
+          AND a.`{DATE_COLUMN}` < :end_exclusive
     """
-    columns = columns + [TREATMENT_COLUMN]
-
-    if since is not None and marks:
-        sql += " WHERE " + " OR ".join(
-            f"a.`{c}` >= :since" for c in marks
-        )
-        params["since"] = since.strftime("%Y-%m-%d %H:%M:%S")
+    params = {
+        "start_date": start_date.isoformat(),
+        "end_exclusive": (end_date + timedelta(days=1)).isoformat(),
+    }
 
     def run():
         frames = []
@@ -505,59 +411,35 @@ def read_appointments(engine, database, columns, since):
                 log(f"    read {sum(len(f) for f in frames):,} rows")
         return (
             pd.concat(frames, ignore_index=True) if frames
-            else pd.DataFrame(columns=columns)
+            else pd.DataFrame()
         )
 
     return with_retries(f"reading {database}.{SOURCE_TABLE}", run)
 
 
-def detect_key(columns, database):
-
-    for candidate in KEY_CANDIDATES:
-        if candidate in columns:
-            return candidate
-
-    raise RuntimeError(
-        f"{database}.{SOURCE_TABLE}: none of the key columns "
-        f"{KEY_CANDIDATES} found. Columns: {columns}. "
-        f"Add the right one to KEY_CANDIDATES."
-    )
-
-
-def extract_all(sources, run_ts, watermarks, full, lookback_days):
+def extract_all(sources, run_ts, start_date, end_date):
 
     engine = make_engine()
     frames = []
-    key = None
 
     try:
         for source in sources:
 
             database, brand = source["database"], source["brand"]
+            log(f"Extracting {database} ({brand}) | {DATE_COLUMN} "
+                f"{start_date} to {end_date}")
 
-            columns = [bq_column_name(c)
-                       for c in source_columns(engine, database)]
-            db_key = detect_key(columns, database)
-
-            if key is None:
-                key = db_key
-            elif db_key != key:
-                raise RuntimeError(
-                    f"Key column differs: {database} uses {db_key}, "
-                    f"others use {key}"
-                )
-
-            last = None if full else watermarks.get(database)
-            since = last - timedelta(days=lookback_days) if last else None
-
-            if since:
-                log(f"Extracting {database} ({brand}) | changed since "
-                    f"{since:%Y-%m-%d %H:%M} WIB")
-            else:
-                log(f"Extracting {database} ({brand}) | all rows")
-
-            df = read_appointments(engine, database, columns, since)
+            df = read_appointments(engine, database, start_date, end_date)
             df.columns = [bq_column_name(c) for c in df.columns]
+
+            if df.empty:
+                log(f"  {brand}: 0 rows")
+                continue
+
+            if KEY not in df.columns:
+                raise RuntimeError(
+                    f"{database}.{SOURCE_TABLE} has no {KEY} column"
+                )
 
             if database in BRAND_BY_TREATMENT_DATABASES:
                 brands = skin_plus_brands(df[TREATMENT_COLUMN])
@@ -569,18 +451,18 @@ def extract_all(sources, run_ts, watermarks, full, lookback_days):
             df.insert(0, "source_database", database)
             df["_extracted_at"] = run_ts
 
-            log(f"  {brand}: {len(df):,} rows, {len(df.columns)} columns")
+            log(f"  {brand}: {len(df):,} rows, "
+                f"{df[KEY].nunique():,} appointments")
 
-            if not df.empty:
-                frames.append(df)
+            frames.append(df)
 
     finally:
         engine.dispose()
 
     if not frames:
-        return pd.DataFrame(), key
+        return pd.DataFrame()
 
-    return pd.concat(frames, ignore_index=True, sort=False), key
+    return pd.concat(frames, ignore_index=True, sort=False)
 
 
 # ============================================================
@@ -766,7 +648,7 @@ def coerce_to_schema(df, schema):
             if not (numbers.dropna() % 1 == 0).all():
                 raise RuntimeError(
                     f"Column {col} is INTEGER in BigQuery but now has "
-                    f"decimals. Run with --full to rebuild the table."
+                    f"decimals. Change the column type in BigQuery first."
                 )
             df[col] = numbers.astype("Int64")
 
@@ -789,10 +671,9 @@ def coerce_to_schema(df, schema):
     return df
 
 
-def validate(df, key):
+def validate(df):
 
-    key_columns = ["source_database", key]
-
+    key_columns = ["source_database", KEY]
     null_keys = int(df[key_columns].isna().any(axis=1).sum())
 
     # An appointment repeats once per treatment, so the key is not unique.
@@ -804,25 +685,12 @@ def validate(df, key):
         f"appointments_with_several_treatments={multi:,}")
 
     if null_keys:
-        raise RuntimeError(
-            f"appointments: null {tuple(key_columns)}"
-        )
+        raise RuntimeError(f"appointments: null {tuple(key_columns)}")
 
 
 # ============================================================
 # 5. LOAD TO BIGQUERY
 # ============================================================
-
-def ensure_dataset(client):
-
-    try:
-        client.get_dataset(DATASET_ID)
-    except NotFound:
-        log(f"Creating dataset {DATASET_ID}")
-        dataset = bigquery.Dataset(DATASET_ID)
-        dataset.location = "asia-southeast2"  # Jakarta region
-        client.create_dataset(dataset, exists_ok=True)
-
 
 def keep_table_alive(client, table_id):
     """Override any default table expiration set on the dataset."""
@@ -834,50 +702,48 @@ def keep_table_alive(client, table_id):
     return client.get_table(table_id)
 
 
-def load_full(client, df, key, target):
-    """
-    Replace the whole table in one atomic load job. When the table
-    already exists, its schema (types and REQUIRED modes) is kept.
-    """
+def range_filter(start_date, end_date):
 
-    schema = None
+    return (f"`{DATE_COLUMN}` BETWEEN DATE '{start_date.isoformat()}' "
+            f"AND DATE '{end_date.isoformat()}'")
 
-    if target is not None:
-        df = coerce_to_schema(df, target.schema)
 
-        # Columns the table has but this extract doesn't: keep, as NULL
-        for field in target.schema:
-            if field.name not in df.columns:
-                df[field.name] = None
+def create_table(client, df):
+    """First run only: create the table from this batch."""
 
-        schema = [f for f in target.schema if f.name in df.columns]
-        order = [f.name for f in target.schema]
-        df = df[order + [c for c in df.columns if c not in order]]
-
-    log(f"FULL REFRESH | loading {len(df):,} rows into {TARGET_TABLE}")
+    log(f"{TARGET_TABLE} does not exist yet: creating it with "
+        f"{len(df):,} rows")
 
     client.load_table_from_dataframe(
         df,
         TARGET_TABLE,
         job_config=bigquery.LoadJobConfig(
-            schema=schema,  # None on the very first load: detected
-            write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+            write_disposition=bigquery.WriteDisposition.WRITE_EMPTY,
         ),
     ).result()
 
-    table = keep_table_alive(client, TARGET_TABLE)
-
-    if table.num_rows != len(df):
-        raise RuntimeError(
-            f"Row count mismatch: expected={len(df)}, "
-            f"actual={table.num_rows}"
-        )
-
-    log(f"Load PASS | {TARGET_TABLE} | rows={table.num_rows:,}")
+    keep_table_alive(client, TARGET_TABLE)
 
 
-def load_incremental(client, df, key, target):
-    """Load the batch to staging, then replace its appointments in the table."""
+def replace_range(client, df, target, start_date, end_date):
+    """
+    Delete the range (and older rows of the same appointments) and insert
+    the new rows, in one transaction.
+    """
+
+    sources = ", ".join(f"'{s['database']}'" for s in SOURCE_DATABASES)
+    delete_range = f"""
+        DELETE FROM `{TARGET_TABLE}`
+        WHERE source_database IN ({sources})
+          AND {range_filter(start_date, end_date)}
+    """
+
+    if df.empty:
+        log("No appointments in the range: deleting the range only")
+        job = client.query(delete_range)
+        job.result()
+        log(f"DELETE PASS | rows_deleted={job.num_dml_affected_rows or 0:,}")
+        return
 
     df = coerce_to_schema(df, target.schema)
 
@@ -886,7 +752,7 @@ def load_incremental(client, df, key, target):
     order = [f.name for f in known_schema]
     df = df[order + [c for c in df.columns if c not in existing]]
 
-    log(f"INCREMENTAL | loading {len(df):,} rows into {STAGING_TABLE}")
+    log(f"Loading {len(df):,} rows into {STAGING_TABLE}")
 
     client.load_table_from_dataframe(
         df,
@@ -905,7 +771,7 @@ def load_incremental(client, df, key, target):
             f"actual={staging.num_rows}"
         )
 
-    # Columns that appeared in Neosoft since the last full load
+    # Columns that appeared in Neosoft since the table was created
     for field in staging.schema:
         if field.name not in existing:
             log(f"  adding new column {field.name} {field.field_type}")
@@ -914,56 +780,63 @@ def load_incremental(client, df, key, target):
                 f"`{field.name}` {field.field_type}"
             ).result()
 
-    # Replace every appointment in the batch: delete its rows, insert the
-    # new ones. An appointment can have several rows (one per treatment),
-    # so a row-by-row MERGE can't be used. One transaction: all or nothing.
-    columns = [f.name for f in staging.schema]
-    key_columns = ["source_database", key]
-    join = " AND ".join(f"T.`{c}` = S.`{c}`" for c in key_columns)
-    cols = ", ".join(f"`{c}`" for c in columns)
+    cols = ", ".join(f"`{f.name}`" for f in staging.schema)
 
     client.query(f"""
         BEGIN TRANSACTION;
 
+        -- 1. the whole range
+        {delete_range};
+
+        -- 2. rows of the same appointments outside the range
+        --    (appointment moved into the range from another date)
         DELETE FROM `{TARGET_TABLE}` AS T
         WHERE EXISTS (
-            SELECT 1 FROM `{STAGING_TABLE}` AS S WHERE {join}
+            SELECT 1 FROM `{STAGING_TABLE}` AS S
+            WHERE T.source_database = S.source_database
+              AND T.`{KEY}` = S.`{KEY}`
         );
 
+        -- 3. the new rows
         INSERT INTO `{TARGET_TABLE}` ({cols})
         SELECT {cols} FROM `{STAGING_TABLE}`;
 
         COMMIT TRANSACTION;
     """).result()
 
-    appointments = len(df[key_columns].drop_duplicates())
+    appointments = len(df[["source_database", KEY]].drop_duplicates())
 
-    log(f"REPLACE PASS | {TARGET_TABLE} | appointments={appointments:,} | "
-        f"rows_inserted={len(df):,}")
+    log(f"REPLACE PASS | {TARGET_TABLE} | {start_date} to {end_date} | "
+        f"appointments={appointments:,} | rows_inserted={len(df):,}")
 
 
 # ============================================================
 # 6. MAIN
 # ============================================================
 
+def parse_date(value):
+
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is not a date like 2026-12-01"
+        )
+
+
 def parse_args():
 
     parser = argparse.ArgumentParser(
-        description="Neosoft appointments -> BigQuery"
+        description="Neosoft appointments -> BigQuery, by come_date range"
     )
     parser.add_argument(
-        "--full", action="store_true",
-        help="Reload every row and replace the table (removes rows "
-             "deleted in Neosoft).",
+        "--start-date", type=parse_date,
+        help=f"First come_date to reload, YYYY-MM-DD "
+             f"(default: {DEFAULT_DAYS - 1} days before today).",
     )
     parser.add_argument(
-        "--incremental", action="store_true",
-        help="Skip the weekly full refresh, even on Sunday.",
-    )
-    parser.add_argument(
-        "--lookback-days", type=int, default=DEFAULT_LOOKBACK_DAYS,
-        help="Incremental safety window before the last loaded change "
-             f"(default {DEFAULT_LOOKBACK_DAYS}).",
+        "--end-date", type=parse_date,
+        help="Last come_date to reload, YYYY-MM-DD (default: today).",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -976,64 +849,54 @@ def main():
 
     args = parse_args()
     run_ts = datetime.now(UTC_TZ)
+    today = datetime.now(JAKARTA_TZ).date()
+
+    end_date = args.end_date or today
+    start_date = args.start_date or end_date - timedelta(days=DEFAULT_DAYS - 1)
+
+    if start_date > end_date:
+        raise RuntimeError(
+            f"start date {start_date} is after end date {end_date}"
+        )
 
     validate_environment()
 
-    client = bigquery.Client(project=PROJECT)
-    target = get_target_table(client)
-
-    weekly = (
-        datetime.now(JAKARTA_TZ).weekday() == FULL_REFRESH_WEEKDAY
-        and not args.incremental
-    )
-
-    full = args.full or target is None or weekly
-
-    if target is None:
-        log(f"{TARGET_TABLE} does not exist yet: running a full load")
-    elif weekly and not args.full:
-        log("Weekly full refresh day: running a full load")
-
-    watermarks = {} if full else get_watermarks(client, target)
-
     log(f"NEOSOFT APPOINTMENTS ETL START | UTC {run_ts.isoformat()} | "
-        f"mode={'FULL' if full else 'INCREMENTAL'} | "
-        f"lookback_days={args.lookback_days}")
+        f"{DATE_COLUMN} {start_date} to {end_date}")
 
-    for database, mark in watermarks.items():
-        log(f"  last loaded change {database}: {mark:%Y-%m-%d %H:%M} WIB")
+    client = bigquery.Client(project=PROJECT)
 
-    df, key = extract_all(
-        SOURCE_DATABASES, run_ts, watermarks, full, args.lookback_days
-    )
+    try:
+        target = client.get_table(TARGET_TABLE)
+    except NotFound:
+        target = None
 
-    if df.empty:
-        if full:
-            raise RuntimeError("Full refresh extracted zero rows")
-        log("No new or changed appointments. Nothing to load.")
-        return
+    df = extract_all(SOURCE_DATABASES, run_ts, start_date, end_date)
 
-    df = transform(df, key)
-    validate(df, key)
+    if not df.empty:
+        df = transform(df, KEY)
+        validate(df)
 
-    log("Rows per brand: " + json.dumps(
-        df["source_brand"].value_counts().to_dict()
-    ))
+        log("Rows per brand: " + json.dumps(
+            df["source_brand"].value_counts().to_dict()
+        ))
 
     if args.dry_run:
-        if target is not None:
-            df = coerce_to_schema(df, target.schema)
-        print(df.dtypes.to_string())
-        print(df.head(10).to_string())
+        if not df.empty:
+            if target is not None:
+                df = coerce_to_schema(df, target.schema)
+            print(df.dtypes.to_string())
+            print(df.head(10).to_string())
         log("DRY RUN: nothing loaded")
         return
 
-    ensure_dataset(client)
-
-    if full:
-        load_full(client, df, key, target)
+    if target is None:
+        if df.empty:
+            log("No appointments in the range and no table yet: nothing to do")
+            return
+        create_table(client, df)
     else:
-        load_incremental(client, df, key, target)
+        replace_range(client, df, target, start_date, end_date)
 
     log("NEOSOFT APPOINTMENTS ETL COMPLETED")
 
