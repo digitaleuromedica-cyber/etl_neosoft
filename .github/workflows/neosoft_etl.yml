@@ -2,8 +2,8 @@ name: Neosoft ETL
 
 on:
   schedule:
-    # 03:25 WIB = 20:25 UTC
-    - cron: '25 20 * * *'
+    # Berjalan harian setiap jam 23:16 UTC (06:16 WIB)
+    - cron: '16 23 * * *'
 
   workflow_dispatch:
 
