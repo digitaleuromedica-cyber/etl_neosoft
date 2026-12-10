@@ -4,13 +4,15 @@ Neosoft MySQL -> BigQuery: appointments
 Reads the `appointments` table from every Neosoft brand database and
 loads them into one table: euromedica-495509.neosoft.appointments
 
-neosoft_skin_plus holds both SKIN+ and SLIM+ clinics. Its appointments
-are joined to their treatments (appointment_treatments ->
-product_treatments), so that database gives one row per appointment
-treatment, with product_treatment_name, and source_brand is set per row
-from SKIN_PLUS_TREATMENT_BRAND (SKIN+ or SLIM+; SKIN+ when the treatment
-is missing or not in the mapping). ESC, ESL and EHL keep one row per
-appointment and take source_brand from their database, as before.
+Every brand's appointments are joined to their treatments
+(appointment_treatments -> product_treatments), so the table has one row
+per appointment treatment, with product_treatment_name (NULL when an
+appointment has no treatment).
+
+source_brand: ESC, ESL and EHL take it from their database.
+neosoft_skin_plus holds both SKIN+ and SLIM+ clinics, so its rows get
+SKIN+ or SLIM+ from SKIN_PLUS_TREATMENT_BRAND (SKIN+ when the treatment
+is missing or not in the mapping).
 
 Two modes:
 - Incremental (default, daily): for each brand, only rows created or
@@ -30,7 +32,7 @@ Two modes:
   table, so IDs stay INTEGER and start_time/end_time stay STRING.
 - Key column: the first of KEY_CANDIDATES found (id_appointments,
   id_appointment, appointment_id, id). Appointment IDs repeat across brands,
-  and within neosoft_skin_plus an appointment has one row per treatment.
+  and an appointment has one row per treatment.
 - Change tracking uses updated_at / created_at, whichever exist. A brand
   with neither is fully re-read on every run.
 - Neosoft DATETIME values have no time zone. They are read as Jakarta
@@ -89,9 +91,9 @@ SOURCE_TABLE = "appointments"
 TARGET_TABLE = f"{DATASET_ID}.appointments"
 STAGING_TABLE = f"{DATASET_ID}._staging_appointments"
 
-# Databases whose appointments are joined to their treatments and branded
-# per treatment with SKIN_PLUS_TREATMENT_BRAND.
-TREATMENT_JOIN_DATABASES = {"neosoft_skin_plus"}
+# Databases whose source_brand comes from the treatment (via
+# SKIN_PLUS_TREATMENT_BRAND) instead of from the database.
+BRAND_BY_TREATMENT_DATABASES = {"neosoft_skin_plus"}
 TREATMENT_COLUMN = "product_treatment_name"
 SKIN_PLUS_DEFAULT_BRAND = "SKIN+"
 
@@ -476,24 +478,20 @@ def read_appointments(engine, database, columns, since):
     marks = [c for c in WATERMARK_CANDIDATES if c in columns]
     params = {}
 
-    if database in TREATMENT_JOIN_DATABASES:
-        sql = f"""
-            SELECT a.*, c.`{TREATMENT_COLUMN}`
-            FROM `{database}`.`{SOURCE_TABLE}` a
-            LEFT JOIN `{database}`.`appointment_treatments` b
-                ON a.`id_appointments` = b.`appointment_id`
-            LEFT JOIN `{database}`.`product_treatments` c
-                ON b.`treatment_id` = c.`id_product_treatment`
-        """
-        prefix = "a."
-        columns = columns + [TREATMENT_COLUMN]
-    else:
-        sql = f"SELECT * FROM `{database}`.`{SOURCE_TABLE}`"
-        prefix = ""
+    # One row per appointment treatment, for every brand
+    sql = f"""
+        SELECT a.*, c.`{TREATMENT_COLUMN}`
+        FROM `{database}`.`{SOURCE_TABLE}` a
+        LEFT JOIN `{database}`.`appointment_treatments` b
+            ON a.`id_appointments` = b.`appointment_id`
+        LEFT JOIN `{database}`.`product_treatments` c
+            ON b.`treatment_id` = c.`id_product_treatment`
+    """
+    columns = columns + [TREATMENT_COLUMN]
 
     if since is not None and marks:
         sql += " WHERE " + " OR ".join(
-            f"{prefix}`{c}` >= :since" for c in marks
+            f"a.`{c}` >= :since" for c in marks
         )
         params["since"] = since.strftime("%Y-%m-%d %H:%M:%S")
 
@@ -561,7 +559,7 @@ def extract_all(sources, run_ts, watermarks, full, lookback_days):
             df = read_appointments(engine, database, columns, since)
             df.columns = [bq_column_name(c) for c in df.columns]
 
-            if database in TREATMENT_JOIN_DATABASES:
+            if database in BRAND_BY_TREATMENT_DATABASES:
                 brands = skin_plus_brands(df[TREATMENT_COLUMN])
                 df.insert(0, "source_brand", brands.to_numpy())
                 log(f"  brands: {brands.value_counts().to_dict()}")
@@ -797,21 +795,17 @@ def validate(df, key):
 
     null_keys = int(df[key_columns].isna().any(axis=1).sum())
 
-    # One row per appointment, except in the treatment-joined databases,
-    # where an appointment repeats once per treatment.
-    single = df[~df["source_database"].isin(TREATMENT_JOIN_DATABASES)]
-    dupes = int(single.duplicated(subset=key_columns).sum())
+    # An appointment repeats once per treatment, so the key is not unique.
+    per_appointment = df.groupby(key_columns).size()
+    multi = int((per_appointment > 1).sum())
 
-    joined = df[df["source_database"].isin(TREATMENT_JOIN_DATABASES)]
-    multi = int((joined.groupby(key_columns).size() > 1).sum())
-
-    log(f"Validation | rows={len(df):,} | null_keys={null_keys} | "
-        f"duplicate_keys={dupes} | "
+    log(f"Validation | rows={len(df):,} | "
+        f"appointments={len(per_appointment):,} | null_keys={null_keys} | "
         f"appointments_with_several_treatments={multi:,}")
 
-    if null_keys or dupes:
+    if null_keys:
         raise RuntimeError(
-            f"appointments: null or duplicate {tuple(key_columns)}"
+            f"appointments: null {tuple(key_columns)}"
         )
 
 
