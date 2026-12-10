@@ -4,11 +4,21 @@ Neosoft MySQL -> BigQuery: appointments
 Reads the `appointments` table from every Neosoft brand database and
 loads them into one table: euromedica-495509.neosoft.appointments
 
+neosoft_skin_plus holds both SKIN+ and SLIM+ clinics. Its appointments
+are joined to their treatments (appointment_treatments ->
+product_treatments), so that database gives one row per appointment
+treatment, with product_treatment_name, and source_brand is set per row
+from SKIN_PLUS_TREATMENT_BRAND (SKIN+ or SLIM+; SKIN+ when the treatment
+is missing or not in the mapping). ESC, ESL and EHL keep one row per
+appointment and take source_brand from their database, as before.
+
 Two modes:
 - Incremental (default, daily): for each brand, only rows created or
   updated since the last load (minus a safety lookback, default 3 days)
-  are read, then MERGEd into the table on (source_database, <key>).
-  New appointments are added, changed ones are updated.
+  are read. For every appointment in that batch, its rows in the table
+  are deleted and the new rows inserted, in one transaction. New
+  appointments are added, changed ones are replaced, and treatments
+  removed from an appointment disappear with it.
 - Full refresh (--full, or automatically every Sunday WIB): every row is reloaded and the table is
   replaced in one atomic load. This also removes appointments that were
   deleted in Neosoft, which incremental runs cannot see.
@@ -19,7 +29,8 @@ Two modes:
   columns>, _extracted_at. Column types are taken from the existing
   table, so IDs stay INTEGER and start_time/end_time stay STRING.
 - Key column: the first of KEY_CANDIDATES found (id_appointments,
-  id_appointment, appointment_id, id). Appointment IDs repeat across brands.
+  id_appointment, appointment_id, id). Appointment IDs repeat across brands,
+  and within neosoft_skin_plus an appointment has one row per treatment.
 - Change tracking uses updated_at / created_at, whichever exist. A brand
   with neither is fully re-read on every run.
 - Neosoft DATETIME values have no time zone. They are read as Jakarta
@@ -78,6 +89,191 @@ SOURCE_TABLE = "appointments"
 TARGET_TABLE = f"{DATASET_ID}.appointments"
 STAGING_TABLE = f"{DATASET_ID}._staging_appointments"
 
+# Databases whose appointments are joined to their treatments and branded
+# per treatment with SKIN_PLUS_TREATMENT_BRAND.
+TREATMENT_JOIN_DATABASES = {"neosoft_skin_plus"}
+TREATMENT_COLUMN = "product_treatment_name"
+SKIN_PLUS_DEFAULT_BRAND = "SKIN+"
+
+# Treatment -> brand for neosoft_skin_plus, from item-wise sales (the brand
+# that sells each treatment most often, SKIN+/SLIM+ preferred over Premium).
+# Treatments not listed here, or appointments without a treatment, get
+# SKIN_PLUS_DEFAULT_BRAND. Matching ignores case, spacing and dash style.
+SKIN_PLUS_TREATMENT_BRAND = {
+    "DNA Matrix": "SKIN+",
+    "Diamond Facial": "SKIN+",
+    "Salmon DNA Vital": "SKIN+",
+    "Skin+ Facial Treatment - All Skin Type": "SKIN+",
+    "Lipo Sculpt": "SLIM+",
+    "Control Lipo Sculpt": "SLIM+",
+    "Power Slim - Doing 1 (0,25 mg)": "SLIM+",
+    "Powercontour Belly": "SLIM+",
+    "ULTRACAV": "SLIM+",
+    "Power Slim - Doing 4 (0,5 mg)": "SLIM+",
+    "LHALA Peel": "SKIN+",
+    "Medical Trilogy All Skin Type": "SKIN+",
+    "DNA Hydro+": "SKIN+",
+    "Acne Clear Booster": "SKIN+",
+    "Derma Detox Facial": "SKIN+",
+    "Control Lipo Max Belly": "SLIM+",
+    "Recovery Trilogy All Skin Type": "SKIN+",
+    "Power Slim - Doing 3 (0,5 mg)": "SLIM+",
+    "Hydra Glow Facial": "SKIN+",
+    "BOTOX - Doing 1": "SKIN+",
+    "Fat Freeze (SLIM+)": "SLIM+",
+    "Power Slim - Doing 2 (0,25 mg)": "SLIM+",
+    "Hollywood Peel Laser": "SKIN+",
+    "Lip Laser": "SKIN+",
+    "PRP Wajah": "SKIN+",
+    "Ruby Facial": "SKIN+",
+    "Lip Mesopeel": "SKIN+",
+    "Hydrawhite": "SKIN+",
+    "Pro Whitening Therapy 2.0": "SKIN+",
+    "Cell Booster Premium 2.0 Face": "SKIN+",
+    "Derma Acne Solution": "SKIN+",
+    "Botox 20": "SKIN+",
+    "Hyalu 5": "SKIN+",
+    "BOTOX - Doing 2": "SKIN+",
+    "Infusion - Whitening & brightening": "SKIN+",
+    "Laser": "SKIN+",
+    "Aqua Clear": "SKIN+",
+    "Maintenance Trilogy All Skin Type": "SKIN+",
+    "Powercontour Arm": "SLIM+",
+    "Lipo Slim Thigh": "SLIM+",
+    "Lipo Slim Belly": "SLIM+",
+    "Lipo Slim Arm": "SLIM+",
+    "Control Lipo Slim Thigh": "SLIM+",
+    "Control Lipo Slim Belly": "SLIM+",
+    "Cell Booster Regular - Brightening": "SKIN+",
+    "Cell Booster Regular - Anti Aging": "SKIN+",
+    "Control Lipo Slim Arm": "SLIM+",
+    "Inject Acne Large": "SKIN+",
+    "Cauter Large": "SKIN+",
+    "Powercontour Thigh (Front/Back)": "SLIM+",
+    "Maxsculpt Belly": "SLIM+",
+    "Power Slim - Doing 5 (0,5 mg)": "SLIM+",
+    "Fat Freeze": "SKIN+",
+    "Lipo Max Belly": "SLIM+",
+    "Proxilis RF": "SKIN+",
+    "Control Lipo Max Arm": "SLIM+",
+    "Face Lite": "SKIN+",
+    "Anti Acne Peel": "SKIN+",
+    "BOTOX - Doing 3": "SKIN+",
+    "Skintox 36": "SKIN+",
+    "Rejuran": "SKIN+",
+    "Brightening Peel": "SKIN+",
+    "Radiant Eye Therapy": "SKIN+",
+    "Ageless Therapy": "SKIN+",
+    "Emerald Facial": "SKIN+",
+    "Sapphire Facial": "SKIN+",
+    "Acne Clear Therapy 2.0": "SKIN+",
+    "Control Lipo Max Thigh": "SLIM+",
+    "Inject Acne Medium": "SKIN+",
+    "Maxsculpt Arm": "SLIM+",
+    "ExoCell 22": "SKIN+",
+    "Diamond Peel": "SKIN+",
+    "HAIR ACTIVE - Doing 1": "SKIN+",
+    "RF Face+Neck": "SKIN+",
+    "Clear Back Peel": "SKIN+",
+    "PRP Rambut": "SKIN+",
+    "Lipo Max Thigh": "SLIM+",
+    "Body Glow Peel - L": "SKIN+",
+    "Lipo Max Arm": "SLIM+",
+    "Cauter Small": "SKIN+",
+    "Cauter Medium": "SKIN+",
+    "Oil Clarifying Facial": "SKIN+",
+    "Inject Acne Small": "SKIN+",
+    "HAIR ACTIVE - Doing 2": "SKIN+",
+    "Kiloburn": "SLIM+",
+    "Luminous Salmon DNA": "SKIN+",
+    "DNA Matrix Lite": "SKIN+",
+    "Body Glow Peel - S": "SKIN+",
+    "Cell Booster - Premium": "SKIN+",
+    "Lymphalift Facial": "SKIN+",
+    "Oxy Clear Treatment+ PDT": "SKIN+",
+    "FILLER": "SKIN+",
+    "Power Slim - Doing 2 (0,25 mg) (SKIN+)": "SKIN+",
+    "Power Slim - Doing 1 (0,25 mg) (SKIN+)": "SKIN+",
+    "Maxsculpt Calf": "SLIM+",
+    "Maxsculpt Thigh (Back)": "SLIM+",
+    "RF Face": "SKIN+",
+    "Body Glow Peel - M": "SKIN+",
+    "Maxsculpt Buttocks": "SLIM+",
+    "Derma Snow White Solution": "SKIN+",
+    "Power Slim - Doing 3 (0,5 mg) (SKIN+)": "SKIN+",
+    "Power Slim - Doing 5 (0,5 mg) (SKIN+)": "SKIN+",
+    "IPL Hair Removal - Half Legs": "SKIN+",
+    "Hydrawhite Knee": "SKIN+",
+    "Cell Booster Premium Neck": "SKIN+",
+    "Power Slim - Doing 4 (0,5 mg) (SKIN+)": "SKIN+",
+    "Powercontour Bust": "SLIM+",
+    "Cell Booster Premium 2.0 Back of Hand": "SKIN+",
+    "Radiance Light Therapy - Underarms": "SKIN+",
+    "IPL Hair Removal - Underarms": "SKIN+",
+    "Maxsculpt Back": "SLIM+",
+    "Cell Booster Premium 2.0 Chest": "SKIN+",
+    "Lipo Cell Thigh": "SLIM+",
+    "Control Lipo Cell Arm": "SLIM+",
+    "Control Lipo Cell Thigh": "SLIM+",
+    "Radiance Light Therapy - Anti Acne": "SKIN+",
+    "Cell Booster Premium 2.0 Neck": "SKIN+",
+    "Growth Factor Therapy": "SKIN+",
+    "Mesogun Injector": "SKIN+",
+    "Infusion Facials (Anti Acne)": "SKIN+",
+    "Ultrahifu Full Face": "SKIN+",
+    "NAD+ Complex Skinbooster": "SKIN+",
+    "Ultrahifu Thight": "SLIM+",
+    "Ultrahifu Arm": "SLIM+",
+    "Exoprime": "SKIN+",
+    "Salmon DNA Facial": "SKIN+",
+    "Wegovy – Doing 1 (0,25 mg)": "SLIM+",
+    "Ultrahifu Belly": "SLIM+",
+    "Ultrahifu Double Chin": "SKIN+",
+    "Power Slim Max – Doing 2 (0,25 mg)": "SLIM+",
+    "Power Slim Max – Doing 1 (0,25 mg)": "SLIM+",
+    "Botox usa": "SKIN+",
+    "chewy glow facial": "SKIN+",
+    "Botox 100IU by Allergan - Doing 2": "SKIN+",
+    "Botox 100IU by Allergan - Doing 1": "SKIN+",
+    "Ultrahifu Neck": "SKIN+",
+    "Powercontour Buttocks": "SLIM+",
+    "Purple Bright Facial": "SKIN+",
+    "Matcha calm facial": "SKIN+",
+    "PRP Stretchmark": "SKIN+",
+    "Power Slim Max – Doing 4 (0,25 mg)": "SLIM+",
+    "Power Slim Max – Doing 3 (0,25 mg)": "SLIM+",
+    "Exocell-22 Neck": "SKIN+",
+    "Radiance Light Therapy - Bikini": "SKIN+",
+    "Combo IPL Hair Removal - Underarms + Brazilian": "SKIN+",
+    "Radiance Light Therapy - Face": "SKIN+",
+    "IPL Hair Removal - Brazilian": "SKIN+",
+    "IPL Hair Removal - Full Legs": "SKIN+",
+    "Infusion Facials (Anti Aging)": "SKIN+",
+    "Acne Body Peel": "SKIN+",
+    "Lipo Cell Belly": "SLIM+",
+    "Control Lipo Cell Belly": "SLIM+",
+    "IPL Hair Removal - Chin": "SKIN+",
+    "IPL Hair Removal - Side Burn": "SKIN+",
+    "Combo IPL Hair Removal - Upper Lip + Chin": "SKIN+",
+    "IPL Hair Removal - Upper Lip": "SKIN+",
+    "Hydrawhite Elbow": "SKIN+",
+    "Mini Laser": "SKIN+",
+    "IPL Hair Removal - Bikini Line": "SKIN+",
+    "IPL Hair Removal - Snail Trail": "SKIN+",
+    "IPL Hair Removal - Chest": "SKIN+",
+    "Combo IPL Hair Removal - Underarms + Brazilian + Lower Legs": "SKIN+",
+    "Combo IPL Hair Removal - Underarms + Brazilian + Full Legs": "SKIN+",
+    "Radiance Light Therapy - Chest": "SKIN+",
+    "IPL Hair Removal - Nipple": "SKIN+",
+    "Radiance Light Therapy - Neck": "SKIN+",
+    "IPL Hair Removal - Half Arms": "SKIN+",
+    "IPL Hair Removal - Full Arms": "SKIN+",
+    "IPL Hair Removal - Buttocks": "SKIN+",
+    "IPL Hair Removal - Back": "SKIN+",
+    "Combo IPL Hair Removal - Hands + Fingers": "SKIN+",
+    "Combo IPL Hair Removal - Feet + Toes": "SKIN+",
+}
+
 KEY_CANDIDATES = ["id_appointments", "id_appointment", "appointment_id", "id"]
 WATERMARK_CANDIDATES = ["updated_at", "created_at"]
 
@@ -124,6 +320,39 @@ def bq_column_name(name):
         clean = f"_{clean}"
 
     return clean
+
+
+def normalize_treatment(name):
+
+    if name is None or (isinstance(name, float) and pd.isna(name)):
+        return ""
+
+    text_value = str(name).replace("\u2013", "-").replace("\u2014", "-")
+
+    return re.sub(r"\s+", " ", text_value).strip().lower()
+
+
+TREATMENT_BRAND_LOOKUP = {
+    normalize_treatment(k): v for k, v in SKIN_PLUS_TREATMENT_BRAND.items()
+}
+
+
+def skin_plus_brands(treatments):
+    """SKIN+ or SLIM+ per row, from the treatment name."""
+
+    keys = treatments.map(normalize_treatment)
+    brands = keys.map(TREATMENT_BRAND_LOOKUP).fillna(SKIN_PLUS_DEFAULT_BRAND)
+
+    unmapped = sorted(
+        {str(t) for t, k in zip(treatments, keys)
+         if k and k not in TREATMENT_BRAND_LOOKUP}
+    )
+
+    if unmapped:
+        log(f"  {len(unmapped)} treatment(s) not in the brand mapping, "
+            f"set to {SKIN_PLUS_DEFAULT_BRAND}: {unmapped}")
+
+    return brands
 
 
 # ============================================================
@@ -245,11 +474,27 @@ def source_columns(engine, database):
 def read_appointments(engine, database, columns, since):
 
     marks = [c for c in WATERMARK_CANDIDATES if c in columns]
-    sql = f"SELECT * FROM `{database}`.`{SOURCE_TABLE}`"
     params = {}
 
+    if database in TREATMENT_JOIN_DATABASES:
+        sql = f"""
+            SELECT a.*, c.`{TREATMENT_COLUMN}`
+            FROM `{database}`.`{SOURCE_TABLE}` a
+            LEFT JOIN `{database}`.`appointment_treatments` b
+                ON a.`id_appointments` = b.`appointment_id`
+            LEFT JOIN `{database}`.`product_treatments` c
+                ON b.`treatment_id` = c.`id_product_treatment`
+        """
+        prefix = "a."
+        columns = columns + [TREATMENT_COLUMN]
+    else:
+        sql = f"SELECT * FROM `{database}`.`{SOURCE_TABLE}`"
+        prefix = ""
+
     if since is not None and marks:
-        sql += " WHERE " + " OR ".join(f"`{c}` >= :since" for c in marks)
+        sql += " WHERE " + " OR ".join(
+            f"{prefix}`{c}` >= :since" for c in marks
+        )
         params["since"] = since.strftime("%Y-%m-%d %H:%M:%S")
 
     def run():
@@ -316,7 +561,13 @@ def extract_all(sources, run_ts, watermarks, full, lookback_days):
             df = read_appointments(engine, database, columns, since)
             df.columns = [bq_column_name(c) for c in df.columns]
 
-            df.insert(0, "source_brand", brand)
+            if database in TREATMENT_JOIN_DATABASES:
+                brands = skin_plus_brands(df[TREATMENT_COLUMN])
+                df.insert(0, "source_brand", brands.to_numpy())
+                log(f"  brands: {brands.value_counts().to_dict()}")
+            else:
+                df.insert(0, "source_brand", brand)
+
             df.insert(0, "source_database", database)
             df["_extracted_at"] = run_ts
 
@@ -494,7 +745,7 @@ def coerce_to_schema(df, schema):
     """
     Cast an incremental batch to the types the BigQuery table already
     has. Without this, a column that happens to be all NULL in today's
-    batch would be loaded as STRING and the MERGE would fail.
+    batch would be loaded as STRING and the INSERT would fail.
     """
 
     types = {f.name: f.field_type for f in schema}
@@ -545,10 +796,18 @@ def validate(df, key):
     key_columns = ["source_database", key]
 
     null_keys = int(df[key_columns].isna().any(axis=1).sum())
-    dupes = int(df.duplicated(subset=key_columns).sum())
+
+    # One row per appointment, except in the treatment-joined databases,
+    # where an appointment repeats once per treatment.
+    single = df[~df["source_database"].isin(TREATMENT_JOIN_DATABASES)]
+    dupes = int(single.duplicated(subset=key_columns).sum())
+
+    joined = df[df["source_database"].isin(TREATMENT_JOIN_DATABASES)]
+    multi = int((joined.groupby(key_columns).size() > 1).sum())
 
     log(f"Validation | rows={len(df):,} | null_keys={null_keys} | "
-        f"duplicate_keys={dupes}")
+        f"duplicate_keys={dupes} | "
+        f"appointments_with_several_treatments={multi:,}")
 
     if null_keys or dupes:
         raise RuntimeError(
@@ -624,7 +883,7 @@ def load_full(client, df, key, target):
 
 
 def load_incremental(client, df, key, target):
-    """Load the batch to staging, then MERGE it into the table."""
+    """Load the batch to staging, then replace its appointments in the table."""
 
     df = coerce_to_schema(df, target.schema)
 
@@ -661,30 +920,32 @@ def load_incremental(client, df, key, target):
                 f"`{field.name}` {field.field_type}"
             ).result()
 
+    # Replace every appointment in the batch: delete its rows, insert the
+    # new ones. An appointment can have several rows (one per treatment),
+    # so a row-by-row MERGE can't be used. One transaction: all or nothing.
     columns = [f.name for f in staging.schema]
     key_columns = ["source_database", key]
-    updates = ",\n            ".join(
-        f"T.`{c}` = S.`{c}`" for c in columns if c not in key_columns
-    )
     join = " AND ".join(f"T.`{c}` = S.`{c}`" for c in key_columns)
-    insert_cols = ", ".join(f"`{c}`" for c in columns)
-    insert_vals = ", ".join(f"S.`{c}`" for c in columns)
+    cols = ", ".join(f"`{c}`" for c in columns)
 
-    job = client.query(f"""
-        MERGE `{TARGET_TABLE}` AS T
-        USING `{STAGING_TABLE}` AS S
-        ON {join}
-        WHEN MATCHED THEN
-            UPDATE SET
-            {updates}
-        WHEN NOT MATCHED THEN
-            INSERT ({insert_cols})
-            VALUES ({insert_vals})
-    """)
-    job.result()
+    client.query(f"""
+        BEGIN TRANSACTION;
 
-    log(f"MERGE PASS | {TARGET_TABLE} | "
-        f"affected_rows={job.num_dml_affected_rows:,}")
+        DELETE FROM `{TARGET_TABLE}` AS T
+        WHERE EXISTS (
+            SELECT 1 FROM `{STAGING_TABLE}` AS S WHERE {join}
+        );
+
+        INSERT INTO `{TARGET_TABLE}` ({cols})
+        SELECT {cols} FROM `{STAGING_TABLE}`;
+
+        COMMIT TRANSACTION;
+    """).result()
+
+    appointments = len(df[key_columns].drop_duplicates())
+
+    log(f"REPLACE PASS | {TARGET_TABLE} | appointments={appointments:,} | "
+        f"rows_inserted={len(df):,}")
 
 
 # ============================================================
