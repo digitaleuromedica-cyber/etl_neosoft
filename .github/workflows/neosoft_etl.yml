@@ -51,3 +51,6 @@ jobs:
 
       - name: Run Neosoft Appointments ETL
         run: python neosoft_appointments.py
+
+      - name: Run Neosoft Outlets ETL
+        run: python neosoft_outlets.py
