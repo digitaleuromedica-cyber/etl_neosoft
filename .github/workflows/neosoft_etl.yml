@@ -54,3 +54,6 @@ jobs:
 
       - name: Run Neosoft Outlets ETL
         run: python neosoft_outlets.py
+
+      - name: Run Neosoft Room Outlets ETL
+        run: python neosoft_room_outlets.py
