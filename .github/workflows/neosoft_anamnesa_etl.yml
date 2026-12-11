@@ -1,9 +1,9 @@
 name: Neosoft Anamnesa ETL
 
 on:
-  schedule:
-    # 01:30 WIB = 18:30 UTC
-    - cron: '30 18 * * *'
+  # schedule:
+  #   # 01:30 WIB = 18:30 UTC
+  #   - cron: '30 18 * * *'
 
   workflow_dispatch:
 
