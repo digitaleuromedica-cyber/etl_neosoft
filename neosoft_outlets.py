@@ -10,6 +10,11 @@ into one table: euromedica-495509.neosoft.outlets
 - Columns added: source_brand, source_database, _extracted_at
   (same names as the existing BigQuery table).
 - Unique key: (source_database, id_outlet). Outlet IDs repeat across brands.
+- neosoft_skin_plus holds SKIN+ and SLIM+ outlets, so its source_brand
+  comes from outlet_name: "SKIN+" and "SLIM+" both -> "SKIN+ SLIM+",
+  only "SKIN+" -> "SKIN+", only "SLIM+" -> "SLIM+" (case-insensitive).
+  Names with neither (e.g. "Training HO") get an empty (NULL) brand and
+  are logged.
 - Schema is kept stable: before loading, the script reads the live table's
   schema and casts every known column to its current BigQuery type
   (e.g. id_outlet INTEGER, opening_hours STRING). New source columns are
@@ -74,6 +79,14 @@ META_COLUMNS = [DB_COL, BRAND_COL]          # first columns, in this order
 PROTECTED = {DB_COL, BRAND_COL, LOADED_AT_COL}
 
 MYSQL_MAX_RETRIES = 3
+
+# Databases whose brand is decided per row from outlet_name.
+# Every keyword found in the name counts; together they give the brand
+# (both found -> "SKIN+ SLIM+"). No keyword found -> empty (NULL) brand.
+OUTLET_NAME_COLUMN = "outlet_name"
+BRAND_BY_OUTLET_NAME = {
+    "neosoft_skin_plus": ["SKIN+", "SLIM+"],
+}
 
 
 # ============================================================
@@ -156,6 +169,41 @@ def read_outlets(engine, database):
             time.sleep(wait)
 
 
+def brand_from_outlet_name(df, database, default_brand):
+    """Brand per row from outlet_name, for databases listed in
+    BRAND_BY_OUTLET_NAME; every other database gets its default brand."""
+
+    keywords = BRAND_BY_OUTLET_NAME.get(database)
+
+    if not keywords:
+        return pd.Series(default_brand, index=df.index, dtype="object")
+
+    if OUTLET_NAME_COLUMN not in df.columns:
+        raise RuntimeError(
+            f"{database}.{SOURCE_TABLE} has no `{OUTLET_NAME_COLUMN}` "
+            f"column, needed to set the brand. Columns: {list(df.columns)}"
+        )
+
+    def pick(name):
+        if isinstance(name, (bytes, bytearray)):
+            name = name.decode("utf-8", errors="replace")
+        if not isinstance(name, str):
+            return None
+        found = [k for k in keywords if k.upper() in name.upper()]
+        return " ".join(found) if found else None
+
+    brands = df[OUTLET_NAME_COLUMN].map(pick)
+    unmatched = brands.isna()
+
+    if unmatched.any():
+        names = sorted({str(n).strip() for n in df.loc[unmatched,
+                                                       OUTLET_NAME_COLUMN]})
+        log(f"  {database}: {int(unmatched.sum())} outlets match no brand "
+            f"keyword, brand left empty: {names}")
+
+    return brands  # unmatched outlets stay None -> NULL in BigQuery
+
+
 def extract_all(sources, run_ts):
 
     engine = make_engine()
@@ -183,11 +231,14 @@ def extract_all(sources, run_ts):
                     f"{sorted(clash)}, which the ETL adds itself"
                 )
 
-            df.insert(0, BRAND_COL, brand)
+            df.insert(0, BRAND_COL,
+                      brand_from_outlet_name(df, database, brand))
             df.insert(0, DB_COL, database)
             df[LOADED_AT_COL] = run_ts
 
-            log(f"  {brand}: {len(df)} rows, {len(df.columns)} columns")
+            counts = df[BRAND_COL].fillna("(empty)").value_counts().to_dict()
+            log(f"  {database}: {len(df)} rows, {len(df.columns)} columns, "
+                f"brands={counts}")
             frames.append(df)
 
     finally:
@@ -519,8 +570,8 @@ def load(client, df, schema):
     table.expires = pd.Timestamp(TABLE_EXPIRATION).to_pydatetime()
     table.description = (
         "Neosoft outlets from all brand databases "
-        "(ESC, EHL, ESL, SKIN+). Key: (source_database, id_outlet). "
-        "Full refresh each run."
+        "(ESC, EHL, ESL, SKIN+, SLIM+). Key: (source_database, id_outlet). "
+        "SKIN+/SLIM+ brand set from outlet_name. Full refresh each run."
     )
     client.update_table(table, ["expires", "description"])
 
@@ -537,8 +588,10 @@ def parse_args():
     parser.add_argument(
         "--brands", nargs="+",
         choices=[s["brand"] for s in SOURCE_DATABASES],
-        help="Load only these brands (default: all). Note: the target "
-             "table is fully replaced, so other brands are removed.",
+        help="Load only these source brands (default: all). SKIN+ loads "
+             "the neosoft_skin_plus database, i.e. both SKIN+ and SLIM+ "
+             "outlets. Note: the target table is fully replaced, so other "
+             "brands are removed.",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -571,7 +624,7 @@ def main():
     validate(df, sources)
 
     log("Rows per brand: " + json.dumps(
-        df[BRAND_COL].value_counts().to_dict()
+        df[BRAND_COL].fillna("(empty)").value_counts().to_dict()
     ))
 
     if args.dry_run:
