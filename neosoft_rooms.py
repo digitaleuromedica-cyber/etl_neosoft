@@ -9,6 +9,10 @@ into one table: euromedica-495509.neosoft.rooms
   the previous table stays as it was.
 - Columns added: brand, source_database, etl_loaded_at.
 - Unique key: (source_database, id_room). Room IDs repeat across brands.
+- neosoft_skin_plus holds both SKIN+ and SLIM+ rooms, so its brand comes
+  from room_name: a name with "SLIM" -> SLIM+, with "SKIN" -> SKIN+.
+  Names with neither (e.g. "CONSULTATION ROOM 2", "Training Room 1")
+  get an empty (NULL) brand and are logged.
 - Neosoft DATETIME values have no time zone. They are read as Jakarta
   time and stored as UTC TIMESTAMP (BigQuery shows them in UTC; use
   DATETIME(col, 'Asia/Jakarta') to see local time).
@@ -65,6 +69,17 @@ SOURCE_KEY = "id_room"
 KEY_COLUMNS = ["source_database", SOURCE_KEY]
 
 MYSQL_MAX_RETRIES = 3
+
+# Databases whose brand is decided per row from room_name.
+# Rules are checked in order; the first keyword found in the name wins.
+# A name matching no rule gets an empty (NULL) brand.
+ROOM_NAME_COLUMN = "room_name"
+BRAND_BY_ROOM_NAME = {
+    "neosoft_skin_plus": [
+        (re.compile(r"\bSLIM\b", re.IGNORECASE), "SLIM+"),
+        (re.compile(r"\bSKIN\b", re.IGNORECASE), "SKIN+"),
+    ],
+}
 
 
 # ============================================================
@@ -147,6 +162,42 @@ def read_rooms(engine, database):
             time.sleep(wait)
 
 
+def brand_from_room_name(df, database, default_brand):
+    """Brand per row from room_name, for databases listed in
+    BRAND_BY_ROOM_NAME; every other database gets its default brand."""
+
+    rules = BRAND_BY_ROOM_NAME.get(database)
+
+    if not rules:
+        return pd.Series(default_brand, index=df.index, dtype="object")
+
+    if ROOM_NAME_COLUMN not in df.columns:
+        raise RuntimeError(
+            f"{database}.{SOURCE_TABLE} has no `{ROOM_NAME_COLUMN}` column, "
+            f"needed to set the brand. Columns: {list(df.columns)}"
+        )
+
+    def pick(name):
+        if isinstance(name, (bytes, bytearray)):
+            name = name.decode("utf-8", errors="replace")
+        if isinstance(name, str):
+            for pattern, brand in rules:
+                if pattern.search(name):
+                    return brand
+        return None
+
+    brands = df[ROOM_NAME_COLUMN].map(pick)
+    unmatched = brands.isna()
+
+    if unmatched.any():
+        names = sorted({str(n).strip() for n in df.loc[unmatched,
+                                                       ROOM_NAME_COLUMN]})
+        log(f"  {database}: {int(unmatched.sum())} rooms match no brand "
+            f"keyword, brand left empty: {names}")
+
+    return brands  # unmatched rooms stay None -> NULL in BigQuery
+
+
 def extract_all(sources, run_ts):
 
     engine = make_engine()
@@ -168,10 +219,11 @@ def extract_all(sources, run_ts):
                 )
 
             df.insert(0, "source_database", database)
-            df.insert(0, "brand", brand)
+            df.insert(0, "brand", brand_from_room_name(df, database, brand))
             df["etl_loaded_at"] = run_ts
 
-            log(f"  {brand}: {len(df)} rows, {len(df.columns)} columns")
+            log(f"  {database}: {len(df)} rows, {len(df.columns)} columns, "
+                f"brands={df['brand'].fillna('(empty)').value_counts().to_dict()}")
             frames.append(df)
 
     finally:
@@ -401,8 +453,8 @@ def load(client, df):
     table.expires = pd.Timestamp(TABLE_EXPIRATION).to_pydatetime()
     table.description = (
         "Neosoft rooms from all brand databases "
-        "(ESC, EHL, ESL, SKIN+). Key: (source_database, id_room). "
-        "Full refresh each run."
+        "(ESC, EHL, ESL, SKIN+, SLIM+). Key: (source_database, id_room). "
+        "SKIN+/SLIM+ brand set from room_name. Full refresh each run."
     )
     client.update_table(table, ["expires", "description"])
 
@@ -419,8 +471,10 @@ def parse_args():
     parser.add_argument(
         "--brands", nargs="+",
         choices=[s["brand"] for s in SOURCE_DATABASES],
-        help="Load only these brands (default: all). Note: the target "
-             "table is fully replaced, so other brands are removed.",
+        help="Load only these source brands (default: all). SKIN+ loads "
+             "the neosoft_skin_plus database, i.e. both SKIN+ and SLIM+ "
+             "rooms. Note: the target table is fully replaced, so other "
+             "brands are removed.",
     )
     parser.add_argument(
         "--dry-run", action="store_true",
@@ -449,7 +503,7 @@ def main():
     validate(df, sources)
 
     log("Rows per brand: " + json.dumps(
-        df["brand"].value_counts().to_dict()
+        df["brand"].fillna("(empty)").value_counts().to_dict()
     ))
 
     if args.dry_run:
