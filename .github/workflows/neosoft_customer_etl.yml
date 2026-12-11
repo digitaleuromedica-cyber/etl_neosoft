@@ -1,9 +1,9 @@
 name: Neosoft Customer ETL
 
 on:
-  schedule:
-    # 01:40 WIB = 18:40 UTC
-    - cron: '40 18 * * *'
+  # schedule:
+  #   # 01:40 WIB = 18:40 UTC
+  #   - cron: '40 18 * * *'
 
   workflow_dispatch:
 
