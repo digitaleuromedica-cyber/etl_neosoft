@@ -19,6 +19,8 @@ into one table: euromedica-495509.neosoft.outlets
   schema and casts every known column to its current BigQuery type
   (e.g. id_outlet INTEGER, opening_hours STRING). New source columns are
   appended at the end; source columns that disappeared are logged.
+  A REQUIRED column that now has empty values (source_brand, see below)
+  is loaded as NULLABLE.
 - Neosoft DATETIME values have no time zone. They are read as Jakarta
   time and stored as UTC TIMESTAMP (BigQuery shows them in UTC; use
   DATETIME(col, 'Asia/Jakarta') to see local time).
@@ -504,7 +506,20 @@ def align_to_schema(df, existing_schema):
 
     ordered = [n for n in existing_names if n in df.columns] + new
     # Partial schema: the client infers the types of the new columns
-    schema = [f for f in existing_schema if f.name in df.columns]
+    schema = []
+    for field in existing_schema:
+        if field.name not in df.columns:
+            continue
+        if field.mode == "REQUIRED" and df[field.name].isna().any():
+            # e.g. source_brand is NULL for SKIN+ outlets with an unclear
+            # name. WRITE_TRUNCATE replaces the schema, so relaxing is safe.
+            log(f"  {field.name} is REQUIRED in {TARGET_TABLE} but has "
+                f"{int(df[field.name].isna().sum())} empty values; "
+                f"loading it as NULLABLE")
+            api = field.to_api_repr()
+            api["mode"] = "NULLABLE"
+            field = bigquery.SchemaField.from_api_repr(api)
+        schema.append(field)
 
     return df[ordered], schema
 
