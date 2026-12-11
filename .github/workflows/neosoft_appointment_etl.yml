@@ -1,9 +1,9 @@
 name: Neosoft Appointment ETL
 
 on:
-  schedule:
-    # 01:35 WIB = 18:35 UTC
-    - cron: '35 18 * * *'
+  # schedule:
+  #   # 01:35 WIB = 18:35 UTC
+  #   - cron: '35 18 * * *'
 
   workflow_dispatch:
 
